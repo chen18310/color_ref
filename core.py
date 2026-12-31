@@ -64,11 +64,13 @@ def cutout(rgb, bgcolor=(255, 255, 255), rect=None, margin=0.06, iters=10,
     return body, mask
 
 
-def palette(rgb, mask, k=6, sample_max=20000, random_state=0, denoise=True):
+def palette(rgb, mask, k=6, sample_max=20000, random_state=0, denoise=True,
+            min_ratio=None):
     """取色板：Lab 空间聚类，返回 (每像素类别, 颜色中心, 占比)
 
     denoise=True 先做保边平滑，并把被丢弃的小簇就近合并，
     避免 k 很大时出现彩色碎点和白洞。
+    k 可以给到十几二十几（画作用），碎点会更多，靠 medianBlur 压。
     """
     src = cv2.bilateralFilter(rgb, 9, 60, 60) if denoise else rgb
 
@@ -76,6 +78,7 @@ def palette(rgb, mask, k=6, sample_max=20000, random_state=0, denoise=True):
     if len(pixels) < 10:
         raise ValueError("主体像素太少，检查掩码")
     rs = np.random.RandomState(random_state)
+    sample_max = max(sample_max, k * 2000)
     idx = rs.choice(len(pixels), min(sample_max, len(pixels)), replace=False)
     lab = cv2.cvtColor(pixels[idx].reshape(-1, 1, 3), cv2.COLOR_RGB2Lab).reshape(-1, 3)
 
@@ -89,7 +92,11 @@ def palette(rgb, mask, k=6, sample_max=20000, random_state=0, denoise=True):
                            cv2.COLOR_Lab2RGB).reshape(-1, 3)
     counts = np.bincount(labels.ravel(), minlength=k) / labels.size
 
-    keep = [i for i in range(k) if counts[i] > 0.005]
+    if min_ratio is None:
+        min_ratio = 0.005 if k <= 8 else 0.002
+    keep = [i for i in range(k) if counts[i] > min_ratio]
+    if not keep:
+        keep = [int(np.argmax(counts))]
     keep = sorted(keep, key=lambda i: -counts[i])
     keep = np.array(keep)
 
@@ -106,9 +113,10 @@ def palette(rgb, mask, k=6, sample_max=20000, random_state=0, denoise=True):
         new_labels[labels == old_i] = nearest
 
     if denoise:
+        ks = 3 if k <= 10 else 5
         tmp = new_labels.copy()
         tmp[tmp < 0] = 0
-        tmp = cv2.medianBlur(tmp.astype(np.uint8), 3).astype(np.int32)
+        tmp = cv2.medianBlur(tmp.astype(np.uint8), ks).astype(np.int32)
         tmp[~mask] = -1
         new_labels = tmp
 
