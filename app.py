@@ -6,13 +6,9 @@ import streamlit as st
 from PIL import Image
 from core import (cutout, cutout_with_box, detect_objects, draw_boxes,
                   palette, quantize, notan, white_balance, color_name,
-                  suggest_k)
+                  suggest_k, detector_available, CN_NAMES)
 
-try:
-    import ultralytics  # noqa: F401
-    HAS_YOLO = True
-except Exception:
-    HAS_YOLO = False
+HAS_YOLO = detector_available()
 
 st.set_page_config(page_title="物品色彩分层参考", layout="wide")
 st.title("物品色彩分层参考")
@@ -52,7 +48,7 @@ with st.sidebar:
     st.subheader("找物体的方式")
     mode = st.radio("模式", modes, index=0)
     if not HAS_YOLO:
-        st.caption("当前环境没装 ultralytics，只能用手动框选。")
+        st.caption("没有找到检测模型，只能用手动框选。")
 
     if mode.startswith("自动"):
         conf = st.slider("检测置信度阈值", 0.15, 0.75, 0.35, 0.05)
@@ -93,7 +89,8 @@ else:
         show(draw_boxes(rgb, items), f"识别到 {len(items)} 个物体")
 
         for i, (name, score, box) in enumerate(items):
-            st.markdown(f"#### {name} · 置信度 {score:.2f}")
+            zh = CN_NAMES.get(name, name)
+            st.markdown(f"#### {zh} · 置信度 {score:.2f}")
             with st.spinner(f"正在分析 {name}…"):
                 body, mask = cutout_with_box(rgb, box)
             if mask.sum() < 500:

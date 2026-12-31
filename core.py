@@ -209,23 +209,109 @@ def color_name(rgb):
 
 # ---------------- YOLO 物体检测 ----------------
 
+COCO_NAMES = [
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train",
+    "truck", "boat", "traffic light", "fire hydrant", "stop sign",
+    "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow",
+    "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag",
+    "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite",
+    "baseball bat", "baseball glove", "skateboard", "surfboard",
+    "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon",
+    "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot",
+    "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant",
+    "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote",
+    "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
+    "refrigerator", "book", "clock", "vase", "scissors", "teddy bear",
+    "hair drier", "toothbrush",
+]
+
+CN_NAMES = {
+    "person": "人", "cup": "杯子", "bottle": "瓶子", "book": "书",
+    "cell phone": "手机", "laptop": "笔记本电脑", "keyboard": "键盘",
+    "mouse": "鼠标", "backpack": "背包", "handbag": "手提包",
+    "scissors": "剪刀", "vase": "花瓶", "potted plant": "盆栽",
+    "bowl": "碗", "chair": "椅子", "dining table": "桌子",
+    "clock": "时钟", "teddy bear": "毛绒玩具", "umbrella": "伞",
+    "apple": "苹果", "banana": "香蕉", "orange": "橙子", "carrot": "胡萝卜",
+    "cake": "蛋糕", "donut": "甜甜圈", "sandwich": "三明治",
+    "remote": "遥控器", "tv": "电视", "bicycle": "自行车", "car": "汽车",
+}
+
+_ONNX_SESSION = None
 _DETECTOR = None
 
 
-def get_detector(model="yolov8n.pt"):
-    """加载并缓存 YOLO 模型，第一次会下载权重"""
+def _letterbox(img, new=640, color=(114, 114, 114)):
+    h, w = img.shape[:2]
+    r = min(new / h, new / w)
+    nh, nw = int(round(h * r)), int(round(w * r))
+    resized = cv2.resize(img, (nw, nh))
+    out = np.full((new, new, 3), color, np.uint8)
+    top, left = (new - nh) // 2, (new - nw) // 2
+    out[top:top + nh, left:left + nw] = resized
+    return out, r, left, top
+
+
+def detect_onnx(rgb, model_path="yolov8n.onnx", conf=0.35, iou=0.45,
+                max_n=6, min_area=2500):
+    """用 ONNX Runtime 跑 YOLOv8，不需要装 torch"""
+    global _ONNX_SESSION
+    if _ONNX_SESSION is None:
+        import onnxruntime as ort
+        _ONNX_SESSION = ort.InferenceSession(
+            model_path, providers=["CPUExecutionProvider"])
+
+    img, r, dx, dy = _letterbox(rgb)
+    x = img[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0
+    out = _ONNX_SESSION.run(
+        None, {_ONNX_SESSION.get_inputs()[0].name: x})[0]
+
+    pred = out[0].T
+    cls_scores = pred[:, 4:]
+    cls_ids = cls_scores.argmax(1)
+    scores = cls_scores[np.arange(len(cls_ids)), cls_ids]
+    keep = scores > conf
+    if not keep.any():
+        return []
+
+    boxes = pred[keep, :4]
+    scores = scores[keep]
+    cls_ids = cls_ids[keep]
+
+    xy = np.empty((len(boxes), 4), np.float32)
+    xy[:, 0] = (boxes[:, 0] - boxes[:, 2] / 2 - dx) / r
+    xy[:, 1] = (boxes[:, 1] - boxes[:, 3] / 2 - dy) / r
+    xy[:, 2] = (boxes[:, 0] + boxes[:, 2] / 2 - dx) / r
+    xy[:, 3] = (boxes[:, 1] + boxes[:, 3] / 2 - dy) / r
+
+    index = cv2.dnn.NMSBoxes(xy.tolist(), scores.tolist(), conf, iou)
+    if len(index) == 0:
+        return []
+
+    h, w = rgb.shape[:2]
+    items = []
+    for i in np.array(index).flatten():
+        x1, y1, x2, y2 = [int(v) for v in xy[i]]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w - 1, x2), min(h - 1, y2)
+        if (x2 - x1) * (y2 - y1) < min_area:
+            continue
+        name = COCO_NAMES[int(cls_ids[i])]
+        items.append((name, float(scores[i]), (x1, y1, x2, y2)))
+
+    items.sort(key=lambda t: -((t[2][2] - t[2][0]) * (t[2][3] - t[2][1])))
+    return items[:max_n]
+
+
+def detect_ultralytics(rgb, model="yolov8n.pt", conf=0.35, max_n=6,
+                       min_area=2500):
+    """用 ultralytics + torch 跑检测（本地有装时用这个）"""
     global _DETECTOR
     if _DETECTOR is None:
         from ultralytics import YOLO
         _DETECTOR = YOLO(model)
-    return _DETECTOR
-
-
-def detect_objects(rgb, model="yolov8n.pt", conf=0.35, max_n=6,
-                   min_area=2500):
-    """找出画面里的物体，返回 [(名称, 置信度, (x1,y1,x2,y2))]，按面积降序"""
-    det = get_detector(model)
-    res = det.predict(rgb, conf=conf, verbose=False)[0]
+    res = _DETECTOR.predict(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                            conf=conf, verbose=False)[0]
     h, w = rgb.shape[:2]
     out = []
     for box in res.boxes:
@@ -241,19 +327,44 @@ def detect_objects(rgb, model="yolov8n.pt", conf=0.35, max_n=6,
     return out[:max_n]
 
 
-def draw_boxes(rgb, items):
+def detector_available(onnx_path="yolov8n.onnx"):
+    """先看有没有 onnx 权重，再看 ultralytics 能不能用"""
+    import os
+    if os.path.exists(onnx_path):
+        try:
+            import onnxruntime  # noqa: F401
+            return True
+        except Exception:
+            pass
+    try:
+        import ultralytics  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def detect_objects(rgb, conf=0.35, onnx_path="yolov8n.onnx", pt_path="yolov8n.pt",
+                   max_n=6):
+    """统一入口：有 onnx 走 onnx，否则走 ultralytics"""
+    import os
+    if os.path.exists(onnx_path):
+        return detect_onnx(rgb, model_path=onnx_path, conf=conf, max_n=max_n)
+    return detect_ultralytics(rgb, model=pt_path, conf=conf, max_n=max_n)
+
+
+def draw_boxes(rgb, items, cn=True):
     """把检测框画到图上看效果"""
     vis = rgb.copy()
     for name, score, (x1, y1, x2, y2) in items:
+        label = f"{CN_NAMES.get(name, name) if cn else name} {score:.2f}"
         cv2.rectangle(vis, (x1, y1), (x2, y2), (255, 80, 0), 3)
-        ty = y1 + 24 if y1 > 26 else y2 - 8
-        cv2.putText(vis, f"{name} {score:.2f}", (x1 + 4, ty),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 80, 0), 2,
-                    cv2.LINE_AA)
+        ty = y1 + 26 if y1 > 28 else y2 - 10
+        cv2.putText(vis, label, (x1 + 4, ty), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.85, (255, 80, 0), 2, cv2.LINE_AA)
     return vis
 
 
-def cutout_with_box(rgb, box, bgcolor=(255, 255, 255), pad=0.06, iters=6):
+def cutout_with_box(rgb, box, bgcolor=(255, 255, 255), pad=0.06, iters=4):
     """用检测框做 grabCut 精修。只在裁剪区内计算，速度快很多"""
     h, w = rgb.shape[:2]
     x1, y1, x2, y2 = box
