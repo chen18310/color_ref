@@ -61,7 +61,9 @@ with st.sidebar:
 
     st.subheader("颜色")
     auto_k = st.checkbox("自动选 k（轮廓系数）", value=False)
-    k = st.slider("色块数量 k", 3, 10, 6, disabled=auto_k)
+    k = st.slider("色块数量 k", 3, 36, 6, disabled=auto_k)
+    st.caption("6 以内适合日常物品；12～24 适合色彩复杂的照片；"
+               "24～36 留给画作平涂参考。k 越大越接近原图细节，相近色也越多。")
 
     st.subheader("其他")
     lv = st.radio("明度分档", [3, 4], index=0, horizontal=True)
@@ -98,7 +100,7 @@ else:
                 continue
 
             with st.spinner("正在取色…"):
-                k_use, sc = suggest_k(rgb, mask) if auto_k else (k, None)
+                k_use, sc = suggest_k(rgb, mask, kmax=min(k, 10)) if auto_k else (k, None)
                 labels, centers, counts = palette(rgb, mask, k=k_use)
                 q = quantize(rgb, mask, labels, centers)
                 idx, vis = notan(rgb, mask, levels=lv)
@@ -121,7 +123,7 @@ else:
         rect = (x1, y1, x2, y2)
         with st.spinner("正在分析…"):
             body, mask = cutout(rgb, rect=rect)
-            k_use, sc = suggest_k(rgb, mask) if auto_k else (k, None)
+            k_use, sc = suggest_k(rgb, mask, kmax=min(k, 10)) if auto_k else (k, None)
             labels, centers, counts = palette(rgb, mask, k=k_use)
             q = quantize(rgb, mask, labels, centers)
             idx, vis = notan(rgb, mask, levels=lv)
@@ -150,3 +152,4 @@ else:
         st.write("YOLO 找出物体 → grabCut 精修边界 → Lab 空间聚类出色卡 → "
                  "明度对比度拉伸后分档。颜色是这张照片里的分布，"
                  "不是物体的真实色值；换光线重拍，色卡会变。")
+
