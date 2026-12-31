@@ -205,3 +205,82 @@ def color_name(rgb):
     light = "深" if v < 70 else ("浅" if v > 195 else "")
     grayf = "灰调" if s < 90 else ""
     return f"{light}{grayf}{hue}"
+
+
+# ---------------- YOLO 物体检测 ----------------
+
+_DETECTOR = None
+
+
+def get_detector(model="yolov8n.pt"):
+    """加载并缓存 YOLO 模型，第一次会下载权重"""
+    global _DETECTOR
+    if _DETECTOR is None:
+        from ultralytics import YOLO
+        _DETECTOR = YOLO(model)
+    return _DETECTOR
+
+
+def detect_objects(rgb, model="yolov8n.pt", conf=0.35, max_n=6,
+                   min_area=2500):
+    """找出画面里的物体，返回 [(名称, 置信度, (x1,y1,x2,y2))]，按面积降序"""
+    det = get_detector(model)
+    res = det.predict(rgb, conf=conf, verbose=False)[0]
+    h, w = rgb.shape[:2]
+    out = []
+    for box in res.boxes:
+        x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+        name = res.names[int(box.cls[0])]
+        score = float(box.conf[0])
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w - 1, x2), min(h - 1, y2)
+        if (x2 - x1) * (y2 - y1) < min_area:
+            continue
+        out.append((name, score, (x1, y1, x2, y2)))
+    out.sort(key=lambda t: -((t[2][2] - t[2][0]) * (t[2][3] - t[2][1])))
+    return out[:max_n]
+
+
+def draw_boxes(rgb, items):
+    """把检测框画到图上看效果"""
+    vis = rgb.copy()
+    for name, score, (x1, y1, x2, y2) in items:
+        cv2.rectangle(vis, (x1, y1), (x2, y2), (255, 80, 0), 3)
+        ty = y1 + 24 if y1 > 26 else y2 - 8
+        cv2.putText(vis, f"{name} {score:.2f}", (x1 + 4, ty),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 80, 0), 2,
+                    cv2.LINE_AA)
+    return vis
+
+
+def cutout_with_box(rgb, box, bgcolor=(255, 255, 255), pad=0.06, iters=6):
+    """用检测框做 grabCut 精修。只在裁剪区内计算，速度快很多"""
+    h, w = rgb.shape[:2]
+    x1, y1, x2, y2 = box
+    px, py = int((x2 - x1) * pad), int((y2 - y1) * pad)
+    cx1, cy1 = max(0, x1 - px), max(0, y1 - py)
+    cx2, cy2 = min(w, x2 + px), min(h, y2 + py)
+    crop = rgb[cy1:cy2, cx1:cx2]
+    if crop.size == 0:
+        return rgb.copy(), np.zeros((h, w), bool)
+
+    ch, cw = crop.shape[:2]
+    scale = min(1.0, 600.0 / max(ch, cw))
+    small = cv2.resize(crop, (int(cw * scale), int(ch * scale))) if scale < 1 else crop
+    sh, sw = small.shape[:2]
+
+    m0 = np.zeros((sh, sw), np.uint8)
+    bgd = np.zeros((1, 65), np.float64)
+    fgd = np.zeros((1, 65), np.float64)
+    cv2.grabCut(cv2.cvtColor(small, cv2.COLOR_RGB2BGR), m0,
+                (2, 2, sw - 4, sh - 4), bgd, fgd, iters, cv2.GC_INIT_WITH_RECT)
+    m_small = np.isin(m0, [cv2.GC_FGD, cv2.GC_PR_FGD]).astype(np.uint8)
+
+    m_crop = cv2.resize(m_small, (cw, ch), interpolation=cv2.INTER_NEAREST)
+    mask = np.zeros((h, w), bool)
+    mask[cy1:cy2, cx1:cx2] = m_crop.astype(bool)
+    mask = clean_mask(mask)
+
+    body = rgb.copy()
+    body[~mask] = bgcolor
+    return body, mask
